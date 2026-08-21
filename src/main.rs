@@ -135,7 +135,7 @@ struct Opts {
         long,
         short,
         help = "linear amplification for vibration",
-        default_value = "1.1"
+        default_value = "1.0"
     )]
     amp: f64,
     #[arg(
