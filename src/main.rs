@@ -1,4 +1,5 @@
 use std::error::Error;
+use std::sync::{Arc, Mutex};
 
 use biquad::{Biquad, Coefficients, DirectForm2Transposed, ToHertz, Q_BUTTERWORTH_F32};
 use buttplug::{
@@ -9,6 +10,9 @@ use clap::Parser;
 use jack::{
     AudioIn, Client, ClientOptions, ClosureProcessHandler, Control, NotificationHandler, PortFlags,
 };
+use tokio::sync::{mpsc, Notify};
+use tokio::task::spawn_blocking;
+use tokio::time::{sleep, timeout, Duration};
 
 struct Notifications;
 
@@ -16,7 +20,84 @@ impl NotificationHandler for Notifications {}
 
 enum Message {
     Data { data: Vec<f32>, sample_rate: usize },
-    Quit,
+}
+
+type VibrateValues = [f64; 2];
+type FilterBank = [DirectForm2Transposed<f32>; 2];
+
+fn create_filters(sample_rate: usize, low: f32, high: f32) -> FilterBank {
+    [
+        Coefficients::<f32>::from_params(
+            biquad::Type::LowPass,
+            (sample_rate as u32).hz(),
+            low.hz(),
+            Q_BUTTERWORTH_F32,
+        )
+        .unwrap(),
+        Coefficients::<f32>::from_params(
+            biquad::Type::HighPass,
+            (sample_rate as u32).hz(),
+            high.hz(),
+            Q_BUTTERWORTH_F32,
+        )
+        .unwrap(),
+    ]
+    .map(DirectForm2Transposed::<f32>::new)
+}
+
+fn analyze_audio(
+    data: Vec<f32>,
+    mut filters: FilterBank,
+    amp: f64,
+    noise_gate: f64,
+    mut max_value: f64,
+    mut total_max_value: [f64; 2],
+) -> (VibrateValues, FilterBank, f64, [f64; 2]) {
+    let mut values = [0.0, 0.0];
+
+    for (i, filter) in filters.iter_mut().enumerate() {
+        let mut sum_squares = 0.0;
+        for &d in &data {
+            let y = filter.run(d) as f64;
+            sum_squares += y * y;
+        }
+        let rms = if data.is_empty() {
+            0.0
+        } else {
+            (sum_squares / data.len() as f64).sqrt()
+        };
+        if rms < noise_gate {
+            values[i] = 0.0;
+            continue;
+        }
+        if rms > total_max_value[i] {
+            total_max_value[i] = rms;
+        }
+        let x = if total_max_value[i] > 0.0 {
+            rms / total_max_value[i]
+        } else {
+            0.0
+        };
+        if x > max_value {
+            max_value = x;
+        }
+        values[i] = x;
+    }
+
+    for x in values.iter_mut() {
+        *x /= max_value;
+        *x *= amp;
+        if *x > 1.0 {
+            *x = 1.0;
+        }
+        if *x < 0.0 {
+            *x = 0.0;
+        }
+    }
+    total_max_value.iter_mut().for_each(|v| *v *= 0.9999);
+    max_value *= 0.999;
+
+    (values, filters, max_value, total_max_value)
 }
 
 fn float_to_bar(x: f64, n: usize) -> String {
@@ -57,6 +138,18 @@ struct Opts {
         default_value = "1.1"
     )]
     amp: f64,
+    #[arg(
+        long,
+        help = "milliseconds between vibration updates",
+        default_value = "50"
+    )]
+    update_ms: u64,
+    #[arg(
+        long,
+        help = "filtered RMS level below which vibration is silenced",
+        default_value = "0.005"
+    )]
+    noise_gate: f64,
     #[arg(
         long,
         short,
@@ -106,66 +199,107 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, mut rx) = mpsc::channel::<Message>(8);
+    let latest_vibration = Arc::new(Mutex::new(None::<VibrateValues>));
+    let vibration_notify = Arc::new(Notify::new());
+    let vibration_shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let bp_device_vibrate = bp_device.clone();
 
+    let latest_vibration_worker = latest_vibration.clone();
+    let vibration_notify_worker = vibration_notify.clone();
+    let vibration_shutdown_worker = vibration_shutdown.clone();
+    let vibrate_handle = tokio::task::spawn(async move {
+        let mut active = false;
+        loop {
+            if active {
+                if timeout(Duration::from_millis(250), vibration_notify_worker.notified())
+                    .await
+                    .is_err()
+                {
+                    let _ = timeout(
+                        Duration::from_millis(250),
+                        bp_device_vibrate
+                            .vibrate(&ScalarValueCommand::ScalarValueVec(vec![0.0, 0.0])),
+                    )
+                    .await;
+                    active = false;
+                    continue;
+                }
+            } else {
+                vibration_notify_worker.notified().await;
+            }
+            let values = latest_vibration_worker.lock().unwrap().take();
+            let Some(values) = values else {
+                if vibration_shutdown_worker.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                continue;
+            };
+            match timeout(
+                Duration::from_secs(1),
+                bp_device_vibrate.vibrate(&ScalarValueCommand::ScalarValueVec(values.to_vec())),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    eprintln!("Buttplug vibrate failed: {e}");
+                    let _ = timeout(
+                        Duration::from_millis(250),
+                        bp_device_vibrate
+                            .vibrate(&ScalarValueCommand::ScalarValueVec(vec![0.0, 0.0])),
+                    )
+                    .await;
+                    active = false;
+                    continue;
+                }
+                Err(_) => {
+                    eprintln!("Buttplug vibrate timed out");
+                    let _ = timeout(
+                        Duration::from_millis(250),
+                        bp_device_vibrate
+                            .vibrate(&ScalarValueCommand::ScalarValueVec(vec![0.0, 0.0])),
+                    )
+                    .await;
+                    active = false;
+                    continue;
+                }
+            }
+            active = true;
+            sleep(Duration::from_millis(args.update_ms)).await;
+        }
+        let _ = timeout(
+            Duration::from_secs(1),
+            bp_device_vibrate.vibrate(&ScalarValueCommand::ScalarValueVec(vec![0.0, 0.0])),
+        )
+        .await;
+    });
+    let latest_vibration_for_handle = latest_vibration.clone();
+    let vibration_notify_for_handle = vibration_notify.clone();
     let handle = tokio::task::spawn(async move {
         let mut max_value = 1e-10;
         let mut total_max_value = [1e-10, 1e-10];
-        while let Ok(Message::Data { data, sample_rate }) = rx.recv() {
-            let mut values: Vec<f64> = [
-                Coefficients::<f32>::from_params(
-                    biquad::Type::LowPass,
-                    (sample_rate as u32).hz(),
-                    args.low.hz(),
-                    Q_BUTTERWORTH_F32,
+        let mut filters = None;
+        while let Some(Message::Data { data, sample_rate }) = rx.recv().await {
+            let filter_bank = filters
+                .take()
+                .unwrap_or_else(|| create_filters(sample_rate, args.low, args.high));
+            let (values, new_filters, new_max_value, new_total_max_value) = spawn_blocking(move || {
+                analyze_audio(
+                    data,
+                    filter_bank,
+                    args.amp,
+                    args.noise_gate,
+                    max_value,
+                    total_max_value,
                 )
-                .unwrap(),
-                Coefficients::<f32>::from_params(
-                    biquad::Type::HighPass,
-                    (sample_rate as u32).hz(),
-                    2000.hz(),
-                    Q_BUTTERWORTH_F32,
-                )
-                .unwrap(),
-            ]
-            .into_iter()
-            .map(DirectForm2Transposed::<f32>::new)
-            .enumerate()
-            .map(|(i, mut b)| {
-                let mut res = Vec::with_capacity(data.len());
-                for &d in &data {
-                    res.push(b.run(d) as f64);
-                }
-                // let num = res.len() as f64;
-                // let mut x = res.iter().map(|x| x.abs()).sum::<f64>() / num;
-                let mut x = res
-                    .iter()
-                    .map(|x| x.abs())
-                    // .max_by(|a, b| a.total_cmp(b))
-                    .min_by(|a, b| a.total_cmp(b))
-                    .unwrap_or_default();
-                if x > total_max_value[i] {
-                    total_max_value[i] = x;
-                }
-                x /= total_max_value[i];
-                if x > max_value {
-                    max_value = x;
-                }
-                x
             })
-            .collect();
-            for (i, x) in values.iter_mut().enumerate() {
-                *x /= max_value;
-                *x *= args.amp;
-                if *x > 1. {
-                    *x = 1.;
-                }
-                if *x < 0. {
-                    *x = 0.;
-                }
-                total_max_value[i] *= 0.9999;
-            }
-            max_value *= 0.999;
+            .await
+            .expect("blocking task panicked");
+
+            filters = Some(new_filters);
+            max_value = new_max_value;
+            total_max_value = new_total_max_value;
 
             if args.debug {
                 print!("{max_value:.4?} {total_max_value:.4?}");
@@ -174,10 +308,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 }
                 println!();
             }
-            bp_device
-                .vibrate(&ScalarValueCommand::ScalarValueVec(values))
-                .await
-                .unwrap();
+            *latest_vibration_for_handle.lock().unwrap() = Some(values);
+            vibration_notify_for_handle.notify_one();
         }
     });
 
@@ -188,12 +320,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
             ClosureProcessHandler::new(move |client, scope| {
                 let sample_rate = client.sample_rate();
                 let data = port.as_slice(scope).to_vec();
-                match tx.send(Message::Data { data, sample_rate }) {
+                match tx.try_send(Message::Data { data, sample_rate }) {
                     Ok(_) => Control::Continue,
-                    Err(e) => {
-                        eprintln!("{e}");
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        eprintln!("Channel closed");
                         Control::Quit
                     }
+                    Err(mpsc::error::TrySendError::Full(_)) => Control::Continue,
                 }
             }),
         )?
@@ -202,8 +335,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     std::io::stdin().read_line(&mut String::new())?;
 
     async_client.deactivate()?;
-    tx.send(Message::Quit)?;
+    drop(tx);
     handle.await?;
+    *latest_vibration.lock().unwrap() = Some([0.0, 0.0]);
+    vibration_shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+    vibration_notify.notify_one();
+    vibrate_handle.await?;
 
     Ok(())
 }
