@@ -30,23 +30,34 @@ enum Message {
 type VibrateValues = [f64; 2];
 type FilterBank = [DirectForm2Transposed<f32>; 2];
 
-async fn set_vibration_values(features: &[ClientDeviceFeature], values: VibrateValues) {
+async fn set_vibration_values(
+    features: &[ClientDeviceFeature],
+    values: VibrateValues,
+) -> Result<(), String> {
     let Some((first, second)) = features.get(0).zip(features.get(1)) else {
-        eprintln!("Expected two vibration outputs");
-        return;
+        return Err("Expected two vibration outputs".to_owned());
     };
-    let first_command = first.run_output(&ClientDeviceOutputCommand::Vibrate(
-        ClientDeviceCommandValue::Percent(values[0]),
-    ));
-    let second_command = second.run_output(&ClientDeviceOutputCommand::Vibrate(
-        ClientDeviceCommandValue::Percent(values[1]),
-    ));
+    let first_command = async {
+        first
+            .run_output(&ClientDeviceOutputCommand::Vibrate(
+                ClientDeviceCommandValue::Percent(values[0]),
+            ))
+            .await
+            .map_err(|e| format!("motor 1: {e}"))
+    };
+    let second_command = async {
+        sleep(Duration::from_millis(5)).await;
+        second
+            .run_output(&ClientDeviceOutputCommand::Vibrate(
+                ClientDeviceCommandValue::Percent(values[1]),
+            ))
+            .await
+            .map_err(|e| format!("motor 2: {e}"))
+    };
     let (first_result, second_result) = tokio::join!(first_command, second_command);
-    if let Err(e) = first_result {
-        eprintln!("Buttplug motor 1 vibrate failed: {e}");
-    }
-    if let Err(e) = second_result {
-        eprintln!("Buttplug motor 2 vibrate failed: {e}");
+    match (first_result, second_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (first, second) => Err(format!("{}{}", first.err().unwrap_or_default(), second.err().map_or(String::new(), |e| format!("; {e}")))),
     }
 }
 
@@ -160,13 +171,13 @@ struct Opts {
         long,
         short,
         help = "linear amplification for vibration",
-        default_value = "1.0"
+        default_value = "1.1"
     )]
     amp: f64,
     #[arg(
         long,
         help = "milliseconds between vibration updates",
-        default_value = "100"
+        default_value = "130"
     )]
     update_ms: u64,
     #[arg(
@@ -249,6 +260,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let vibration_shutdown_worker = vibration_shutdown.clone();
     let vibrate_handle = tokio::task::spawn(async move {
         let mut active = false;
+        let mut backoff_ms = args.update_ms;
         loop {
             if active {
                 if timeout(Duration::from_millis(250), vibration_notify_worker.notified())
@@ -261,6 +273,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     )
                     .await;
                     active = false;
+                    backoff_ms = (backoff_ms.saturating_mul(2)).min(2_000);
+                    eprintln!("Vibration deadman triggered; backing off for {backoff_ms} ms");
+                    sleep(Duration::from_millis(backoff_ms)).await;
                     continue;
                 }
             } else {
@@ -273,13 +288,28 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 }
                 continue;
             };
-            match timeout(
+            let send_result = timeout(
                 Duration::from_secs(1),
                 set_vibration_values(&vibration_features, values),
             )
-            .await
-            {
-                Ok(()) => {}
+            .await;
+            match send_result {
+                Ok(Ok(())) => {
+                    backoff_ms = args.update_ms;
+                }
+                Ok(Err(e)) => {
+                    eprintln!("Buttplug vibrate failed: {e}");
+                    let _ = timeout(
+                        Duration::from_millis(250),
+                        set_vibration_values(&vibration_features, [0.0, 0.0]),
+                    )
+                    .await;
+                    active = false;
+                    backoff_ms = (backoff_ms.saturating_mul(2)).min(2_000);
+                    eprintln!("Vibration command failed; backing off for {backoff_ms} ms: {e}");
+                    sleep(Duration::from_millis(backoff_ms)).await;
+                    continue;
+                }
                 Err(_) => {
                     eprintln!("Buttplug vibrate timed out");
                     let _ = timeout(
@@ -287,7 +317,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         set_vibration_values(&vibration_features, [0.0, 0.0]),
                     )
                     .await;
-                    break;
+                    active = false;
+                    backoff_ms = (backoff_ms.saturating_mul(2)).min(2_000);
+                    eprintln!("Vibration command timed out; backing off for {backoff_ms} ms");
+                    sleep(Duration::from_millis(backoff_ms)).await;
+                    continue;
                 }
             }
             active = true;
