@@ -3,8 +3,13 @@ use std::sync::{Arc, Mutex};
 
 use biquad::{Biquad, Coefficients, DirectForm2Transposed, ToHertz, Q_BUTTERWORTH_F32};
 use buttplug::{
-    client::{ButtplugClient, ScalarValueCommand},
-    core::connector::new_json_ws_client_connector,
+    device::{ClientDeviceCommandValue, ClientDeviceFeature, ClientDeviceOutputCommand},
+    ButtplugClient, ButtplugWebsocketClientTransport,
+    serializer::ButtplugClientJSONSerializer,
+};
+use buttplug_core::{
+    connector::ButtplugRemoteConnector,
+    message::{ButtplugClientMessageV4, ButtplugServerMessageV4, OutputType},
 };
 use clap::Parser;
 use jack::{
@@ -24,6 +29,26 @@ enum Message {
 
 type VibrateValues = [f64; 2];
 type FilterBank = [DirectForm2Transposed<f32>; 2];
+
+async fn set_vibration_values(features: &[ClientDeviceFeature], values: VibrateValues) {
+    let Some((first, second)) = features.get(0).zip(features.get(1)) else {
+        eprintln!("Expected two vibration outputs");
+        return;
+    };
+    let first_command = first.run_output(&ClientDeviceOutputCommand::Vibrate(
+        ClientDeviceCommandValue::Percent(values[0]),
+    ));
+    let second_command = second.run_output(&ClientDeviceOutputCommand::Vibrate(
+        ClientDeviceCommandValue::Percent(values[1]),
+    ));
+    let (first_result, second_result) = tokio::join!(first_command, second_command);
+    if let Err(e) = first_result {
+        eprintln!("Buttplug motor 1 vibrate failed: {e}");
+    }
+    if let Err(e) = second_result {
+        eprintln!("Buttplug motor 2 vibrate failed: {e}");
+    }
+}
 
 fn create_filters(sample_rate: usize, low: f32, high: f32) -> FilterBank {
     [
@@ -121,14 +146,14 @@ struct Opts {
         long,
         short,
         help = "frequency in Hz for lowp ass",
-        default_value = "200.0"
+        default_value = "650"
     )]
     low: f32,
     #[arg(
         long,
         short = 'f',
         help = "frequency in Hz for high pass",
-        default_value = "1000.0"
+        default_value = "1200.0"
     )]
     high: f32,
     #[arg(
@@ -141,7 +166,7 @@ struct Opts {
     #[arg(
         long,
         help = "milliseconds between vibration updates",
-        default_value = "50"
+        default_value = "80"
     )]
     update_ms: u64,
     #[arg(
@@ -169,11 +194,22 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let args = Opts::parse();
 
     let bp = ButtplugClient::new("MusicBoom");
-    let connector = new_json_ws_client_connector(&args.uri);
+    let transport = ButtplugWebsocketClientTransport::new_insecure_connector(&args.uri);
+    let connector = ButtplugRemoteConnector::<
+        _,
+        ButtplugClientJSONSerializer,
+        ButtplugClientMessageV4,
+        ButtplugServerMessageV4,
+    >::new(transport);
     bp.connect(connector).await?;
     bp.start_scanning().await?;
     bp.stop_scanning().await?;
-    let bp_device = bp.devices()[0].clone();
+    let bp_device = bp
+        .devices()
+        .values()
+        .next()
+        .cloned()
+        .ok_or("No Buttplug devices found")?;
 
     let (client, _client_status) = Client::new("MusicBoom", ClientOptions::NO_START_SERVER)?;
 
@@ -203,7 +239,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let latest_vibration = Arc::new(Mutex::new(None::<VibrateValues>));
     let vibration_notify = Arc::new(Notify::new());
     let vibration_shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let bp_device_vibrate = bp_device.clone();
+    let vibration_features = bp_device.outputs(OutputType::Vibrate);
+    if vibration_features.len() < 2 {
+        return Err("The selected device does not expose two vibration outputs".into());
+    }
 
     let latest_vibration_worker = latest_vibration.clone();
     let vibration_notify_worker = vibration_notify.clone();
@@ -218,8 +257,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 {
                     let _ = timeout(
                         Duration::from_millis(250),
-                        bp_device_vibrate
-                            .vibrate(&ScalarValueCommand::ScalarValueVec(vec![0.0, 0.0])),
+                        set_vibration_values(&vibration_features, [0.0, 0.0]),
                     )
                     .await;
                     active = false;
@@ -237,32 +275,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
             };
             match timeout(
                 Duration::from_secs(1),
-                bp_device_vibrate.vibrate(&ScalarValueCommand::ScalarValueVec(values.to_vec())),
+                set_vibration_values(&vibration_features, values),
             )
             .await
             {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    eprintln!("Buttplug vibrate failed: {e}");
-                    let _ = timeout(
-                        Duration::from_millis(250),
-                        bp_device_vibrate
-                            .vibrate(&ScalarValueCommand::ScalarValueVec(vec![0.0, 0.0])),
-                    )
-                    .await;
-                    active = false;
-                    continue;
-                }
+                Ok(()) => {}
                 Err(_) => {
                     eprintln!("Buttplug vibrate timed out");
                     let _ = timeout(
                         Duration::from_millis(250),
-                        bp_device_vibrate
-                            .vibrate(&ScalarValueCommand::ScalarValueVec(vec![0.0, 0.0])),
+                        set_vibration_values(&vibration_features, [0.0, 0.0]),
                     )
                     .await;
-                    active = false;
-                    continue;
+                    break;
                 }
             }
             active = true;
@@ -270,7 +295,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         let _ = timeout(
             Duration::from_secs(1),
-            bp_device_vibrate.vibrate(&ScalarValueCommand::ScalarValueVec(vec![0.0, 0.0])),
+            set_vibration_values(&vibration_features, [0.0, 0.0]),
         )
         .await;
     });

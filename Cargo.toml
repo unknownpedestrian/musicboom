@@ -6,7 +6,8 @@ edition = "2021"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-buttplug = "7.1.11"
+buttplug = "11.0.0"
+buttplug_core = "11.0.0"
 jack = "0.11.4"
 biquad = "0.4.2"
 tokio = { version = "1.35.1", features = ["full"] }
