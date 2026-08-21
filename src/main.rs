@@ -166,7 +166,7 @@ struct Opts {
     #[arg(
         long,
         help = "milliseconds between vibration updates",
-        default_value = "80"
+        default_value = "100"
     )]
     update_ms: u64,
     #[arg(
